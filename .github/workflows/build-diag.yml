@@ -1,0 +1,206 @@
+# ARMSX2 2.9.6 "Diag" -- experimental diagnostic APK (NOT the Performance Edition).
+#
+# What this does:
+#   1. Checks out the public ARMSX2/ARMSX2 repo at the EXACT commit of release 2.9.6.
+#   2. Applies armsx2-diag.patch (CMake note fix + CPU topology diagnostic) and proves the
+#      resulting tree is byte-for-byte the audited "src_diag" tree.
+#   3. Installs JDK 21, Android SDK, NDK 29.0.14206865, CMake 3.31.6, Rust Android target.
+#   4. Runs build-diag-apk.sh, then verify-diag-apk.sh.
+#   5. Publishes the APK, its SHA-256 and the reports as workflow artifacts.
+#
+# It is manual only (workflow_dispatch), needs no secrets, holds no private keys, writes
+# nothing back to GitHub and installs nothing anywhere.
+#
+# Repository layout this file expects (all at the repo root, next to .github/):
+#   armsx2-diag.patch  build-diag-apk.sh  verify-diag-apk.sh
+#   tree-fingerprint.txt  tree-manifest.sha256.gz  SHA256SUMS.txt
+name: Build ARMSX2 Diag APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      pgo:
+        description: "PGO mode. optimize = same as project releases; none = faster, use it if optimize fails"
+        type: choice
+        options:
+          - optimize
+          - none
+        default: optimize
+      skip_tree_check:
+        description: "Skip the source-tree fingerprint check (leave OFF unless told otherwise)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-armsx2-diag
+  cancel-in-progress: false
+
+env:
+  ARMSX2_COMMIT: 1e0baabf5db74087ce2a4e7c5673ada48059f0f9
+  APK_ID: com.armsx2.diag
+  VN: 2.9.6-diag1
+  VC: "1796"
+  NDK_VERSION: 29.0.14206865
+  CMAKE_VERSION: 3.31.6
+
+jobs:
+  build:
+    name: Build APK (arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - name: Check out this repository (patch and scripts)
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify the uploaded files are intact
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: Check out ARMSX2 2.9.6 at the pinned commit
+        uses: actions/checkout@v7
+        with:
+          repository: ARMSX2/ARMSX2
+          ref: ${{ env.ARMSX2_COMMIT }}
+          path: src_diag
+          persist-credentials: false
+
+      - name: Confirm the pinned commit
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git -C src_diag rev-parse HEAD)"
+          echo "checked out: $HEAD_SHA"
+          test "$HEAD_SHA" = "$ARMSX2_COMMIT"
+
+      - name: Apply the diagnostic patch (zero fuzz)
+        run: |
+          set -euo pipefail
+          patch -p1 -d src_diag -F0 --no-backup-if-mismatch < armsx2-diag.patch
+
+      - name: Prove the tree equals the audited src_diag
+        env:
+          SKIP_TREE_CHECK: ${{ inputs.skip_tree_check }}
+        run: |
+          set -euo pipefail
+          ( cd src_diag && find . -path ./.git -prune -o -type f -print0 \
+              | LC_ALL=C sort -z | xargs -0 sha256sum ) > tree.manifest
+          GOT="$(sha256sum tree.manifest | cut -d' ' -f1)"
+          WANT="$(head -1 tree-fingerprint.txt | cut -d' ' -f1)"
+          echo "files in tree : $(wc -l < tree.manifest)"
+          echo "fingerprint   : $GOT"
+          echo "expected      : $WANT"
+          if [ "$GOT" != "$WANT" ]; then
+            echo "::error::The source tree differs from the audited src_diag. First differences:"
+            diff <(zcat tree-manifest.sha256.gz) tree.manifest | head -40 || true
+            if [ "$SKIP_TREE_CHECK" = "true" ]; then
+              echo "skip_tree_check is ON: continuing anyway"
+            else
+              exit 1
+            fi
+          else
+            echo "OK: tree is identical to the audited src_diag"
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install NDK and CMake (exact versions)
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "ndk;${NDK_VERSION}" "cmake;${CMAKE_VERSION}"
+          test -d "$ANDROID_HOME/ndk/${NDK_VERSION}"
+          test -d "$ANDROID_HOME/cmake/${CMAKE_VERSION}"
+          echo "NDK : $ANDROID_HOME/ndk/${NDK_VERSION}"
+          echo "CMake: $ANDROID_HOME/cmake/${CMAKE_VERSION}"
+
+      - name: Install the Rust Android target (for librashader)
+        run: |
+          set -euo pipefail
+          cargo --version
+          rustup target add aarch64-linux-android
+
+      - name: Create a throwaway debug keystore (generated here, never stored)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -keypass android -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build the APK (build-diag-apk.sh)
+        id: build
+        env:
+          SRC_DIAG: ${{ github.workspace }}/src_diag
+          OUT_DIR: ${{ github.workspace }}/diag_out
+          PGO: ${{ inputs.pgo }}
+        run: bash build-diag-apk.sh
+
+      - name: Verify the APK (verify-diag-apk.sh)
+        id: verify
+        if: steps.build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          APK="$(ls diag_out/ARMSX2-*.apk | head -1)"
+          bash verify-diag-apk.sh "$APK" 2>&1 | tee diag_out/verify_report.txt
+
+      - name: Write the job summary
+        if: always()
+        run: |
+          {
+            echo "## ARMSX2 Diag build"
+            echo
+            echo "Experimental diagnostic build. Not installed anywhere automatically."
+            echo
+            echo "- build step : ${{ steps.build.outcome }}"
+            echo "- verify step: ${{ steps.verify.outcome }}"
+            echo
+            echo '### Build report'
+            echo '```'
+            cat diag_out/build_report_*.txt 2>/dev/null || echo "(no build report was produced)"
+            echo '```'
+            echo '### SHA-256'
+            echo '```'
+            cat diag_out/*.apk.sha256 2>/dev/null || echo "(no APK was produced)"
+            echo '```'
+            echo '### Verification'
+            echo '```'
+            cat diag_out/verify_report.txt 2>/dev/null || echo "(verification did not run)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the APK
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: armsx2-diag-apk
+          path: |
+            diag_out/ARMSX2-*.apk
+            diag_out/ARMSX2-*.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish the reports and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: armsx2-diag-reports
+          path: |
+            diag_out/*.txt
+            diag_out/*.log
+          if-no-files-found: warn
+          retention-days: 14
