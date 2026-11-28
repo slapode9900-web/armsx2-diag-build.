@@ -2,8 +2,9 @@
 #
 # What this does:
 #   1. Checks out the public ARMSX2/ARMSX2 repo at the EXACT commit of release 2.9.6.
-#   2. Applies armsx2-diag.patch (CMake note fix + CPU topology diagnostic) and proves the
-#      resulting tree is byte-for-byte the audited "src_diag" tree.
+#   2. Proves the checkout is identical to that commit (git status), applies armsx2-diag.patch
+#      (CMake note fix + CPU topology diagnostic), then verifies the tree against the audited
+#      manifest with verify-tree.sh (no modified/removed files; extras only under strict rules).
 #   3. Installs JDK 21, Android SDK, NDK 29.0.14206865, CMake 3.31.6, Rust Android target.
 #   4. Runs build-diag-apk.sh, then verify-diag-apk.sh.
 #   5. Publishes the APK, its SHA-256 and the reports as workflow artifacts.
@@ -12,8 +13,9 @@
 # nothing back to GitHub and installs nothing anywhere.
 #
 # Repository layout this file expects (all at the repo root, next to .github/):
-#   armsx2-diag.patch  build-diag-apk.sh  verify-diag-apk.sh
+#   armsx2-diag.patch  build-diag-apk.sh  verify-diag-apk.sh  verify-tree.sh
 #   tree-fingerprint.txt  tree-manifest.sha256.gz  SHA256SUMS.txt
+#   (optional) expected-extra-files.txt  -- pins the exact extra paths once they are known
 name: Build ARMSX2 Diag APK
 
 on:
@@ -26,10 +28,6 @@ on:
           - optimize
           - none
         default: optimize
-      skip_tree_check:
-        description: "Skip the source-tree fingerprint check (leave OFF unless told otherwise)"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -74,35 +72,28 @@ jobs:
           HEAD_SHA="$(git -C src_diag rev-parse HEAD)"
           echo "checked out: $HEAD_SHA"
           test "$HEAD_SHA" = "$ARMSX2_COMMIT"
+          # The working tree must be byte-identical to the commit (git is the authority).
+          DIRTY="$(git -C src_diag status --porcelain --untracked-files=all)"
+          if [ -n "$DIRTY" ]; then
+            echo "::error::The checkout is not identical to the pinned commit:"
+            echo "$DIRTY" | head -50
+            exit 1
+          fi
+          echo "OK: working tree is clean and identical to the commit"
 
       - name: Apply the diagnostic patch (zero fuzz)
         run: |
           set -euo pipefail
           patch -p1 -d src_diag -F0 --no-backup-if-mismatch < armsx2-diag.patch
 
-      - name: Prove the tree equals the audited src_diag
-        env:
-          SKIP_TREE_CHECK: ${{ inputs.skip_tree_check }}
+      - name: Verify the tree against the audited manifest (strict)
         run: |
           set -euo pipefail
-          ( cd src_diag && find . -path ./.git -prune -o -type f -print0 \
-              | LC_ALL=C sort -z | xargs -0 sha256sum ) > tree.manifest
-          GOT="$(sha256sum tree.manifest | cut -d' ' -f1)"
-          WANT="$(head -1 tree-fingerprint.txt | cut -d' ' -f1)"
-          echo "files in tree : $(wc -l < tree.manifest)"
-          echo "fingerprint   : $GOT"
-          echo "expected      : $WANT"
-          if [ "$GOT" != "$WANT" ]; then
-            echo "::error::The source tree differs from the audited src_diag. First differences:"
-            diff <(zcat tree-manifest.sha256.gz) tree.manifest | head -40 || true
-            if [ "$SKIP_TREE_CHECK" = "true" ]; then
-              echo "skip_tree_check is ON: continuing anyway"
-            else
-              exit 1
-            fi
-          else
-            echo "OK: tree is identical to the audited src_diag"
-          fi
+          mkdir -p diag_out
+          EXTRAS=""
+          if [ -f expected-extra-files.txt ]; then EXTRAS="expected-extra-files.txt"; fi
+          bash verify-tree.sh src_diag tree-manifest.sha256.gz tree-fingerprint.txt \
+            diag_out/tree_check_report.txt $EXTRAS
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -169,6 +160,10 @@ jobs:
             echo "- build step : ${{ steps.build.outcome }}"
             echo "- verify step: ${{ steps.verify.outcome }}"
             echo
+            echo '### Source tree check'
+            echo '```'
+            cat diag_out/tree_check_report.txt 2>/dev/null || echo "(tree check did not run)"
+            echo '```'
             echo '### Build report'
             echo '```'
             cat diag_out/build_report_*.txt 2>/dev/null || echo "(no build report was produced)"
